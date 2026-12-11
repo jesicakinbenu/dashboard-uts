@@ -407,6 +407,7 @@ NAV = [
     "04 · K-Means",
     "05 · Dashboard",
     "06 · Rekomendasi",
+    "07 · Prediksi Data Baru",
 ]
 
 st.markdown('<div class="nav-wrap"></div>', unsafe_allow_html=True)
@@ -1591,6 +1592,185 @@ terukur. Dampak aktual hanya diketahui setelah implementasi dan pengukuran lanju
 
 
 # ---------------------------------------------------------------------------
+# Halaman 07 - Prediksi Data Baru (impor Excel -> prediksi -> unduh Excel)
+# ---------------------------------------------------------------------------
+
+KOL_PREDIKSI = ["Customer_ID", "Recency", "Frequency", "Monetary"]
+
+
+@st.cache_resource(show_spinner=False)
+def muat_model_prediksi():
+    """Scaler + K-Means (k=3) + peta cluster -> label segmen dari data latih RFM."""
+    rfm_latih = st.session_state["rfm"]
+    Xs, scaler, kolom = seg.siapkan_fitur(rfm_latih)
+    km, labels = seg.latih_kmeans(Xs, 3, random_state=42)
+    prof = seg.label_segmen(seg.profil_segmen(rfm_latih, labels))
+    peta = prof.set_index("Cluster")["label_segmen"].to_dict()
+    return scaler, km, kolom, peta, prof
+
+
+def prediksi_baru(df: pd.DataFrame) -> pd.DataFrame:
+    scaler, km, kolom, peta, _ = muat_model_prediksi()
+    Xs = scaler.transform(df[kolom].astype(float).values)
+    labels = km.predict(Xs)
+    out = df.copy()
+    out["Cluster"] = labels
+    out["Segmen_Prediksi"] = pd.Series(labels).map(peta).fillna("Tidak diketahui")
+    return out
+
+
+def ke_excel(hasil: pd.DataFrame, ringkas: pd.DataFrame) -> bytes:
+    import io
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        hasil.to_excel(w, sheet_name="Hasil Prediksi", index=False)
+        ringkas.to_excel(w, sheet_name="Ringkasan Segmen", index=False)
+    return buf.getvalue()
+
+
+def template_excel() -> bytes:
+    tpl = st.session_state["rfm"][KOL_PREDIKSI].head(10).copy()
+    tpl.insert(0, "No", range(1, len(tpl) + 1))
+    return ke_excel(tpl, pd.DataFrame({"Petunjuk": [
+        "Isi kolom Recency (hari), Frequency, dan Monetary (Rp).",
+        "Customer_ID boleh kode baru, tidak harus ada di data latih.",
+        "Simpan sebagai Excel (.xlsx) lalu unggah pada halaman ini.",
+    ]}))
+
+
+def halaman_prediksi():
+    hero("07 - Prediksi Data Baru (Impor Excel)",
+         "Unggah data pelanggan baru berformat Excel, dapatkan prediksi segmen, "
+         "lalu unduh hasilnya dalam format Excel.", "#2DD4BF")
+
+    st.markdown("### 7a. Alur Kerja")
+    st.markdown(
+        """
+1. **Unduh template** Excel di bawah (format kolom: `Customer_ID`, `Recency`, `Frequency`, `Monetary`).
+2. **Isi data baru** dari luar sistem pada template tersebut, simpan sebagai `.xlsx`.
+3. **Unggah file** pada kotak di bawah - model K-Means RFM yang sama dengan Halaman 04
+   langsung memprediksi segmen tiap baris.
+4. **Unduh hasil prediksi** dalam format Excel (2 sheet: *Hasil Prediksi* & *Ringkasan Segmen*).
+        """
+    )
+
+    st.markdown("### 7b. Template Input (Excel)")
+    st.download_button("Unduh Template Excel", template_excel(),
+                       "Template_Prediksi_Segmen.xlsx",
+                       "application/vnd.openxmlformats-officedocument."
+                       "spreadsheetml.sheet", use_container_width=True)
+
+    st.markdown("### 7c. Unggah Data Baru")
+    up = st.file_uploader("Pilih file Excel/CSV data baru", type=["xlsx", "xls", "csv"],
+                          label_visibility="collapsed")
+    if up is None:
+        st.info("Belum ada file. Unduh template, isi data baru, lalu unggah di sini.")
+        return
+
+    try:
+        if up.name.lower().endswith(".csv"):
+            df_in = pd.read_csv(up)
+        else:
+            df_in = pd.read_excel(up)
+    except Exception as e:
+        st.error(f"Gagal membaca file: {e}")
+        return
+
+    df_in.columns = [str(c).strip() for c in df_in.columns]
+    kolom_baca = [c for c in KOL_PREDIKSI if c in df_in.columns]
+    if len(kolom_baca) < 4:
+        st.error("Kolom wajib tidak lengkap. File harus memuat: "
+                 f"`{', '.join(KOL_PREDIKSI)}`. Unduh template terlebih dulu.")
+        return
+
+    df_in = df_in[kolom_baca].copy()
+    for c in ["Recency", "Frequency", "Monetary"]:
+        df_in[c] = pd.to_numeric(df_in[c], errors="coerce")
+    df_in["Customer_ID"] = df_in["Customer_ID"].astype(str)
+    baris_invalid = df_in[["Recency", "Frequency", "Monetary"]].isna().any(axis=1)
+    if baris_invalid.any():
+        st.warning(f"{fmt_angka(int(baris_invalid.sum()))} baris bernilai kosong/non-angka "
+                   "akan dibuang dari prediksi.")
+        df_in = df_in[~baris_invalid]
+    if df_in.empty:
+        st.error("Tidak ada baris valid untuk diprediksi.")
+        return
+
+    with st.spinner("Menjalankan prediksi segmen..."):
+        hasil = prediksi_baru(df_in)
+
+    _, _, _, peta, prof_latih = muat_model_prediksi()
+    ringkas = (hasil.groupby("Segmen_Prediksi")
+               .agg(Jumlah_Pelanggan=("Customer_ID", "count"),
+                    Recency_Rata2=("Recency", "mean"),
+                    Frequency_Rata2=("Frequency", "mean"),
+                    Monetary_Rata2=("Monetary", "mean"))
+               .reset_index().round(2))
+    ringkas["Rekomendasi_Aksi"] = ringkas["Segmen_Prediksi"].map({
+        "Loyal Customers": "Pertahankan: reward, early access, jaga stok produk andalan.",
+        "Potential Loyal": "Kembangkan: bundling & upsell produk ber-lift tinggi.",
+        "Churn Risk": "Menangkan kembali: diskon personal & penawaran khusus.",
+        "New Customers": "Onboarding: cross-sell produk populer sejak transaksi awal.",
+        "Hibernating": "Reaktivasi: pengingat promo berkala.",
+    }).fillna("Kembangkan potensi lewat promosi bertarget.")
+
+    st.markdown("### 7d. Hasil Prediksi")
+    kartu_kpi([
+        ("Baris Diprediksi", fmt_angka(len(hasil)), "#2DD4BF"),
+        ("Segmen Ditemukan", fmt_angka(hasil["Segmen_Prediksi"].nunique()), "#38BDF8"),
+        ("Pelanggan Unik", fmt_angka(hasil["Customer_ID"].nunique()), "#C9A24B"),
+        ("Model", "K-Means RFM (k=3)", "#818CF8"),
+    ])
+
+    c1, c2 = st.columns(2)
+    with c1:
+        cnt = (hasil["Segmen_Prediksi"].value_counts().reset_index()
+               .rename(columns={"index": "Segmen_Prediksi", "count": "Jumlah"}))
+        cnt.columns = ["Segmen_Prediksi", "Jumlah"]
+        cnt["Label"] = cnt["Jumlah"].map(fmt_angka)
+        fig = px.bar(cnt, x="Jumlah", y="Segmen_Prediksi", orientation="h",
+                     text="Label", title="Distribusi Segmen Hasil Prediksi",
+                     color_discrete_sequence=["#2DD4BF"])
+        fig.update_layout(yaxis={"categoryorder": "total ascending"})
+        vmax = float(cnt["Jumlah"].max())
+        fig.update_xaxes(tickvals=ticks_ribuan(cnt["Jumlah"], maks=4)[0],
+                         ticktext=ticks_ribuan(cnt["Jumlah"], maks=4)[1],
+                         range=[0, vmax * 1.25])
+        fig.update_traces(textposition="outside", textfont=dict(size=10))
+        gaya(fig, tinggi=380, mr=60, ml=140)
+        st.plotly_chart(fig, use_container_width=True)
+    with c2:
+        st.markdown(tabel_html(
+            pd.DataFrame({
+                "Segmen": ringkas["Segmen_Prediksi"],
+                "Jumlah": ringkas["Jumlah_Pelanggan"].map(fmt_angka),
+                "Recency (hari)": ringkas["Recency_Rata2"].map(lambda v: fmt_des(v, 1)),
+                "Frequency": ringkas["Frequency_Rata2"].map(lambda v: fmt_des(v, 1)),
+                "Monetary": ringkas["Monetary_Rata2"].map(fmt_rupiah),
+            }), num_cols=["Jumlah", "Recency (hari)", "Frequency", "Monetary"]),
+            unsafe_allow_html=True)
+
+    st.markdown("#### Detail per Baris (20 pertama)")
+    detail = hasil.head(20).copy()
+    detail["Recency"] = detail["Recency"].map(fmt_angka)
+    detail["Frequency"] = detail["Frequency"].map(fmt_angka)
+    detail["Monetary"] = detail["Monetary"].map(fmt_rupiah)
+    detail["Cluster"] = detail["Cluster"].map(str)
+    st.dataframe(detail[KOL_PREDIKSI + ["Cluster", "Segmen_Prediksi"]],
+                 use_container_width=True, hide_index=True)
+
+    st.markdown("### 7e. Unduh Hasil Prediksi (Excel)")
+    st.caption("File Excel berisi sheet **Hasil Prediksi** (semua baris + segmen) "
+               "dan **Ringkasan Segmen** (rekap + rekomendasi aksi per segmen).")
+    nama_file = "Hasil_Prediksi_Segmen.xlsx"
+    st.download_button("Unduh Hasil Prediksi (Excel)",
+                       ke_excel(hasil, ringkas), nama_file,
+                       "application/vnd.openxmlformats-officedocument."
+                       "spreadsheetml.sheet", type="primary",
+                       use_container_width=True)
+
+
+# ---------------------------------------------------------------------------
 # Router
 # ---------------------------------------------------------------------------
 
@@ -1602,5 +1782,6 @@ ROUTER = {
     "04 · K-Means": halaman_kmeans,
     "05 · Dashboard": halaman_dashboard,
     "06 · Rekomendasi": halaman_rekomendasi,
+    "07 · Prediksi Data Baru": halaman_prediksi,
 }
 ROUTER[halaman]()
